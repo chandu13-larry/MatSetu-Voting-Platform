@@ -240,7 +240,11 @@ This project is licensed under the MIT License.
 
 ## 👨‍💻 Author
 
-**Charan K M**
+** Amogh nagur **
+** Chandu p    **
+** Charan km   **
+** D Yuvaraj   **
+
 
 ---
 
