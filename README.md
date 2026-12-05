@@ -246,10 +246,5 @@ This project is licensed under the MIT License.
 ** D Yuvaraj   **
 
 
----
-
-GitHub: https://github.com/charan-km777
-
----
 
 ⭐ If you like this project, please consider giving it a star on GitHub.
