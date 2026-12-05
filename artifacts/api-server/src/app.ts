@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import express, { type Express } from "express";
 import cors from "cors";
 import pinoHttp from "pino-http";
@@ -8,6 +10,15 @@ import {
   createInMemoryMatSetuRepository,
   type MatSetuRepository,
 } from "./matsetu-store";
+
+function resolveClientDistDir(): string | undefined {
+  const candidates = [
+    path.resolve(process.cwd(), "artifacts/matsetu/dist/public"),
+    path.resolve(process.cwd(), "../matsetu/dist/public"),
+    path.resolve(import.meta.dirname, "../../matsetu/dist/public"),
+  ];
+  return candidates.find((dir) => fs.existsSync(path.join(dir, "index.html")));
+}
 
 export const createApp = (repository: MatSetuRepository): Express => {
   const app: Express = express();
@@ -37,6 +48,17 @@ export const createApp = (repository: MatSetuRepository): Express => {
 
   app.use("/api", healthRouter);
   app.use("/api", createMatSetuRouter(repository));
+
+  const clientDistDir = resolveClientDistDir();
+  if (clientDistDir) {
+    app.use(express.static(clientDistDir));
+    app.use((req, res, next) => {
+      if (req.method !== "GET" || req.path.startsWith("/api")) {
+        return next();
+      }
+      res.sendFile(path.join(clientDistDir, "index.html"));
+    });
+  }
 
   return app;
 };
