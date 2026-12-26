@@ -4,7 +4,7 @@ import { Link, Route, Switch, useLocation, useRoute } from 'wouter';
 import {
   Activity as ActivityIcon, ArrowLeft, ArrowUpRight, Blocks, Camera, Check, CheckCircle2, ChevronRight,
   CircleAlert, Clock3, Copy, Database, Fingerprint, Gauge, Inbox, LayoutDashboard, LoaderCircle, Menu,
-  Network, Plus, RefreshCw, Search, ShieldCheck, UserRound, UsersRound, Video, Vote, X, XCircle,
+  Network, Plus, RefreshCw, Search, ShieldCheck, Trophy, UserRound, UsersRound, Video, Vote, X, XCircle,
   type LucideIcon,
 } from 'lucide-react';
 import {
@@ -29,6 +29,140 @@ const initials = (name: string) => name.split(' ').map((part) => part[0]).slice(
 
 const FACE_API_SCRIPT = 'https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js';
 const FACE_API_MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
+
+const SEPOLIA_PUBLIC_RPCS = [
+  'https://ethereum-sepolia-rpc.publicnode.com',
+  'https://sepolia.drpc.org',
+  'https://eth-sepolia.api.onfinality.io/public',
+];
+const SEL_VOTING_OPEN = '0xa95824b4';
+const SEL_CANDIDATE_COUNT = '0xa9a981a3';
+const SEL_CANDIDATES = '0x3477ee2e';
+
+type OnChainCandidateResult = {
+  id: number;
+  name: string;
+  voteCount: number;
+};
+
+type OnChainElectionResults = {
+  votingOpen: boolean;
+  candidates: OnChainCandidateResult[];
+  totalVotes: number;
+};
+
+const hexToUtf8 = (hex: string): string => {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < hex.length; i += 2) {
+    bytes[i / 2] = parseInt(hex.slice(i, i + 2), 16);
+  }
+  return new TextDecoder().decode(bytes);
+};
+
+async function rpcEthCall(
+  contractAddress: string,
+  data: string,
+  chainId: number,
+): Promise<string> {
+  const endpoints = chainId === 11155111
+    ? SEPOLIA_PUBLIC_RPCS
+    : chainId === 31337
+      ? ['http://127.0.0.1:8545']
+      : [];
+
+  let lastError: unknown = new Error('No RPC endpoint configured for this chain.');
+
+  for (const url of endpoints) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'eth_call',
+          params: [{ to: contractAddress, data }, 'latest'],
+        }),
+      });
+      if (!response.ok) throw new Error(`RPC returned HTTP ${response.status}`);
+      const json = (await response.json()) as { result?: string; error?: { message?: string } };
+      if (json.error) throw new Error(json.error.message ?? 'Contract read failed.');
+      if (typeof json.result === 'string' && json.result.startsWith('0x')) {
+        return json.result;
+      }
+      throw new Error('Unexpected RPC response.');
+    } catch (cause) {
+      lastError = cause;
+    }
+  }
+
+  if (window.ethereum) {
+    try {
+      const walletChain = await window.ethereum.request({ method: 'eth_chainId' });
+      if (typeof walletChain === 'string' && parseInt(walletChain, 16) === chainId) {
+        const result = await window.ethereum.request({
+          method: 'eth_call',
+          params: [{ to: contractAddress, data }, 'latest'],
+        });
+        if (typeof result === 'string' && result.startsWith('0x')) {
+          return result;
+        }
+      }
+    } catch (cause) {
+      lastError = cause;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Could not read election results from the blockchain.');
+}
+
+async function loadOnChainResults(
+  contractAddress: string,
+  chainId: number,
+): Promise<OnChainElectionResults> {
+  const [openHex, countHex] = await Promise.all([
+    rpcEthCall(contractAddress, SEL_VOTING_OPEN, chainId),
+    rpcEthCall(contractAddress, SEL_CANDIDATE_COUNT, chainId),
+  ]);
+
+  const cleanOpen = openHex.slice(2);
+  const cleanCount = countHex.slice(2);
+  if (cleanOpen.length < 64 || cleanCount.length < 64) {
+    throw new Error('No Election contract found at this address on the configured network.');
+  }
+
+  const votingOpen = parseInt(cleanOpen.slice(0, 64), 16) !== 0;
+  const count = parseInt(cleanCount.slice(0, 64), 16);
+  if (!Number.isFinite(count) || count < 0 || count > 1000) {
+    throw new Error('Unexpected candidate count returned by the contract.');
+  }
+
+  const indices = Array.from({ length: count }, (_, idx) => idx + 1);
+  const candidates = await Promise.all(
+    indices.map(async (id): Promise<OnChainCandidateResult> => {
+      const calldata = `${SEL_CANDIDATES}${id.toString(16).padStart(64, '0')}`;
+      const raw = (await rpcEthCall(contractAddress, calldata, chainId)).slice(2);
+      if (raw.length < 192) {
+        throw new Error(`Could not decode candidate ${id} from contract.`);
+      }
+      const parsedId = parseInt(raw.slice(0, 64), 16);
+      const strOffsetBytes = parseInt(raw.slice(64, 128), 16);
+      const voteCount = parseInt(raw.slice(128, 192), 16);
+      const lenStart = strOffsetBytes * 2;
+      if (raw.length < lenStart + 64) {
+        throw new Error(`Malformed candidate ${id} name data.`);
+      }
+      const strLenBytes = parseInt(raw.slice(lenStart, lenStart + 64), 16);
+      const dataStart = lenStart + 64;
+      const nameHex = raw.slice(dataStart, dataStart + strLenBytes * 2);
+      const name = hexToUtf8(nameHex) || `Candidate ${id}`;
+      return { id: parsedId || id, name, voteCount };
+    }),
+  );
+
+  const totalVotes = candidates.reduce((sum, item) => sum + item.voteCount, 0);
+  return { votingOpen, candidates, totalVotes };
+}
 
 type FaceApi = {
   nets: {
@@ -179,10 +313,222 @@ function ElectionCard({ election }: { election: Election }) {
   return <Link href={`/elections/${election.id}`} data-testid={`card-election-${election.id}`} className="group rounded-2xl border border-border bg-card p-5 shadow-sm hover:-translate-y-1 hover:border-primary/40 hover:shadow-md"><div className="flex items-start justify-between gap-4"><div className="flex h-11 w-11 items-center justify-center rounded-xl bg-secondary font-display text-base font-semibold text-primary">{election.title.split(' ').map((w) => w[0]).slice(0, 2).join('')}</div><div className="flex flex-wrap justify-end gap-2">{election.isDemo && <StatusPill value="demo" tone="amber" />}<StatusPill value={election.status} /></div></div><h2 className="mt-6 font-display text-2xl font-semibold tracking-[-0.03em]">{election.title}</h2><div className="mt-5 grid grid-cols-3 gap-3 border-t border-border pt-4"><DataPair label="Candidates" value={election.candidateCount} /><DataPair label="Voters" value={election.voterCount} /><DataPair label="Starts" value={formatDate(election.startAt)} /></div><div className="mt-5 flex items-center justify-between text-[10px] font-bold uppercase tracking-[0.12em] text-muted-foreground group-hover:text-primary">Inspect ballot <ArrowUpRight size={15} /></div></Link>;
 }
 
+function ElectionResultsPanel({ election, refreshKey }: { election: Election; refreshKey: number }) {
+  const contractConfigured = !election.isDemo &&
+    /^0x[a-fA-F0-9]{40}$/.test(election.contractAddress) &&
+    Boolean(election.network) &&
+    Number.isSafeInteger(election.chainId) &&
+    (election.chainId ?? 0) > 0;
+
+  const [results, setResults] = useState<OnChainElectionResults | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [manualTick, setManualTick] = useState(0);
+  const [now, setNow] = useState(Date.now);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const fetchResults = useCallback(async (silent = false) => {
+    if (!contractConfigured || !election.chainId) {
+      setResults(null);
+      setError('');
+      setLoading(false);
+      return;
+    }
+    if (!silent) setLoading(true);
+    setError('');
+    try {
+      const next = await loadOnChainResults(election.contractAddress, election.chainId);
+      setResults(next);
+    } catch (cause) {
+      if (!silent) {
+        setError(cause instanceof Error ? cause.message : 'Could not load on-chain vote counts.');
+      }
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [contractConfigured, election.contractAddress, election.chainId]);
+
+  useEffect(() => {
+    void fetchResults(false);
+    if (!contractConfigured) return;
+    const poller = window.setInterval(() => { void fetchResults(true); }, 20_000);
+    return () => window.clearInterval(poller);
+  }, [fetchResults, contractConfigured, refreshKey, manualTick]);
+
+  const sorted = useMemo(
+    () => results ? [...results.candidates].sort((a, b) => b.voteCount - a.voteCount || a.id - b.id) : [],
+    [results],
+  );
+  const topVotes = sorted[0]?.voteCount ?? 0;
+  const leaders = sorted.filter((c) => c.voteCount === topVotes && topVotes > 0);
+  const runnerUpVotes = sorted[1]?.voteCount ?? 0;
+  const margin = topVotes - runnerUpVotes;
+  const windowEnded = now > new Date(election.endAt).getTime();
+  const isFinal = Boolean(results && (!results.votingOpen || election.status === 'closed' || windowEnded));
+
+  return (
+    <section className="mt-6 rounded-3xl border border-border bg-card p-6 shadow-sm md:p-8" data-testid="election-results-panel">
+      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+        <div>
+          <div className="font-mono text-[10px] uppercase tracking-[0.15em] text-primary">On-chain results</div>
+          <h2 className="mt-2 font-display text-2xl font-semibold tracking-[-0.03em]">Live standings & winner</h2>
+          <p className="mt-2 max-w-2xl text-xs leading-5 text-muted-foreground">
+            Tallies are read directly from the deployed smart contract on {election.network ?? 'the configured network'}—no candidate choices are stored in MongoDB.
+          </p>
+        </div>
+        {contractConfigured && (
+          <button
+            type="button"
+            data-testid="button-refresh-results"
+            onClick={() => setManualTick((tick) => tick + 1)}
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-lg border border-border px-4 py-2 text-xs font-bold text-primary hover:bg-secondary disabled:opacity-50"
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh results
+          </button>
+        )}
+      </div>
+
+      {election.isDemo ? (
+        <div className="mt-5 rounded-xl border border-[#e4c98e] bg-[#fff8e8] p-4 text-xs leading-5 text-[#79551d]">
+          Demo records do not have a deployed smart contract or live vote counts.
+        </div>
+      ) : !contractConfigured ? (
+        <div className="mt-5 rounded-xl bg-secondary/70 p-4 text-xs leading-5 text-muted-foreground">
+          Assign a deployed Election contract below to display live vote counts and the winning candidate here.
+        </div>
+      ) : loading && !results ? (
+        <div className="mt-5 space-y-3">
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-10 w-full" />
+        </div>
+      ) : error && !results ? (
+        <div className="mt-5 space-y-3">
+          <InlineError message={error} />
+          <button
+            type="button"
+            onClick={() => void fetchResults(false)}
+            className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs font-bold hover:border-primary hover:text-primary"
+          >
+            <RefreshCw size={13} /> Try again
+          </button>
+        </div>
+      ) : results ? (
+        <div className="mt-6 space-y-6">
+          {error && <InlineError message={error} />}
+
+          {results.totalVotes === 0 ? (
+            <div className="rounded-2xl border border-dashed border-border bg-secondary/50 p-6 text-center">
+              <div className="font-display text-xl font-semibold">No votes cast yet</div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                The leader and winner will appear here automatically as soon as the first ballot is confirmed on-chain.
+              </p>
+            </div>
+          ) : leaders.length > 1 ? (
+            <div className="rounded-2xl border border-[#e4c98e] bg-[#fff8e8] p-5 md:p-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[#91601d]">
+                  <Trophy size={18} />
+                  <span className="font-mono text-[10px] font-bold uppercase tracking-[0.14em]">
+                    {isFinal ? 'Final result · Tied' : 'Live standings · Tied'}
+                  </span>
+                </div>
+                <StatusPill value={isFinal ? 'voting closed' : 'voting open'} tone="amber" />
+              </div>
+              <h3 data-testid="text-election-winner" className="mt-3 font-display text-3xl font-semibold tracking-[-0.04em] text-[#5e3d0e]">
+                Tie: {leaders.map((l) => l.name).join(' & ')}
+              </h3>
+              <p className="mt-2 text-xs text-[#79551d]">
+                Tied at {topVotes} {topVotes === 1 ? 'vote' : 'votes'} each out of {results.totalVotes} total ballots.
+              </p>
+            </div>
+          ) : (
+            <div className={`rounded-2xl p-5 md:p-6 ${isFinal ? 'bg-sidebar text-sidebar-foreground' : 'border border-primary/25 bg-[#e8f3eb]'}`}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className={`flex items-center gap-2 ${isFinal ? 'text-sidebar-primary' : 'text-[#236448]'}`}>
+                  <Trophy size={18} />
+                  <span className="font-mono text-[10px] font-bold uppercase tracking-[0.14em]">
+                    {isFinal ? 'Official winner' : 'Current leader'}
+                  </span>
+                </div>
+                <StatusPill
+                  value={isFinal ? (results.votingOpen ? 'window ended' : 'voting closed') : 'voting open'}
+                  tone={isFinal ? 'blue' : 'green'}
+                />
+              </div>
+              <div className="mt-3 flex flex-wrap items-baseline justify-between gap-4">
+                <h3
+                  data-testid="text-election-winner"
+                  className={`font-display text-3xl font-semibold tracking-[-0.04em] md:text-4xl ${isFinal ? 'text-sidebar-foreground' : 'text-[#163f2e]'}`}
+                >
+                  {isFinal ? 'Winner: ' : 'Leading: '}
+                  {leaders[0].name}
+                </h3>
+                <span className={`rounded-full px-3 py-1 font-mono text-xs font-bold ${isFinal ? 'bg-sidebar-primary text-sidebar-primary-foreground' : 'bg-[#236448] text-white'}`}>
+                  {topVotes} {topVotes === 1 ? 'vote' : 'votes'} ({((topVotes / results.totalVotes) * 100).toFixed(1)}%)
+                </span>
+              </div>
+              <p className={`mt-2 text-xs ${isFinal ? 'text-sidebar-foreground/70' : 'text-[#2e5e49]'}`}>
+                {isFinal ? 'Won' : 'Ahead'} by {margin} {margin === 1 ? 'vote' : 'votes'} out of {results.totalVotes} total {results.totalVotes === 1 ? 'ballot' : 'ballots'}.
+              </p>
+            </div>
+          )}
+
+          <div className="space-y-4">
+            {sorted.map((candidate, index) => {
+              const pct = results.totalVotes > 0 ? (candidate.voteCount / results.totalVotes) * 100 : 0;
+              const isTop = candidate.voteCount > 0 && candidate.voteCount === topVotes;
+              return (
+                <div key={candidate.id} data-testid={`result-candidate-${candidate.id}`}>
+                  <div className="mb-2 flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono text-[10px] font-bold ${isTop ? 'bg-primary text-primary-foreground' : 'bg-secondary text-muted-foreground'}`}>
+                        #{index + 1}
+                      </span>
+                      <span className="truncate text-sm font-semibold">{candidate.name}</span>
+                      {isTop && (
+                        <StatusPill
+                          value={leaders.length > 1 ? 'tied' : isFinal ? 'winner' : 'leading'}
+                          tone={leaders.length > 1 ? 'amber' : 'green'}
+                        />
+                      )}
+                    </div>
+                    <span className="shrink-0 font-mono text-xs font-semibold text-muted-foreground">
+                      {candidate.voteCount} {candidate.voteCount === 1 ? 'vote' : 'votes'} · {pct.toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="h-2.5 overflow-hidden rounded-full bg-secondary">
+                    <div
+                      className={`h-full rounded-full transition-all duration-500 ${isTop ? 'bg-primary' : 'bg-foreground/25'}`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="grid gap-4 rounded-xl bg-secondary/70 p-4 sm:grid-cols-3">
+            <DataPair label="Total ballots cast" value={results.totalVotes} />
+            <DataPair label="Contract voting status" value={results.votingOpen ? 'Open' : 'Closed'} />
+            <DataPair label="Candidates on-chain" value={results.candidates.length} />
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 function ElectionDetail() {
   const [, params] = useRoute('/elections/:id');
   const id = params?.id ?? '';
   const query = useGetElection(id);
+  const [resultsRefreshKey, setResultsRefreshKey] = useState(0);
   if (query.isLoading) return <div><Skeleton className="h-9 w-28" /><Skeleton className="mt-8 h-48 w-full" /></div>;
   if (query.isError || !query.data) return <ErrorState retry={() => query.refetch()} />;
   const election = query.data;
@@ -221,8 +567,9 @@ function ElectionDetail() {
           </div>
         </div>
       </div>
+      <ElectionResultsPanel election={election} refreshKey={resultsRefreshKey} />
       <ElectionContractSettings election={election} />
-      <BallotPanel election={election} />
+      <BallotPanel election={election} onBallotConfirmed={() => setResultsRefreshKey((key) => key + 1)} />
     </div>
   );
 }
@@ -320,7 +667,7 @@ function ElectionContractSettings({ election }: { election: Election }) {
   </section>;
 }
 
-function BallotPanel({ election }: { election: Election }) {
+function BallotPanel({ election, onBallotConfirmed }: { election: Election; onBallotConfirmed?: () => void }) {
   const voters = useGetVoters();
   const verifyIdentity = useVerifyVoter();
   const [account, setAccount] = useState('');
@@ -453,6 +800,7 @@ function BallotPanel({ election }: { election: Election }) {
       setTransactionHash(result.hash);
       setAccount(result.account);
       setState('confirmed');
+      onBallotConfirmed?.();
     } catch (cause) {
       const failure = cause as WalletFailure;
       setState(failure.kind === 'cancelled' ? 'cancelled' : failure.kind === 'duplicate' ? 'duplicate' : 'error');
